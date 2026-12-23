@@ -527,17 +527,19 @@ function updateEnvFile(kvPairs) {
   let content = "";
   try { content = fs.readFileSync(ENV_PATH, "utf8"); } catch(_) {}
 
-  for (const [key, value] of Object.entries(kvPairs)) {
-    const escaped = String(value).replace(/"/g, '\\"');
+  for (const [key, rawValue] of Object.entries(kvPairs)) {
+    // A line break would let one value add other settings to the file.
+    const value = String(rawValue ?? "").replace(/[\x00-\x1f\x7f]/g, "");
+    const escaped = value.replace(/"/g, '\\"');
     const regex = new RegExp(`^${key}=.*$`, "m");
     const line = `${key}=${escaped}`;
     if (regex.test(content)) {
-      content = content.replace(regex, line);
+      content = content.replace(regex, () => line);
     } else {
       content = content.trimEnd() + "\n" + line + "\n";
     }
     // Also update process.env so runtime reflects change immediately
-    process.env[key] = String(value);
+    process.env[key] = value;
   }
 
   try {
@@ -583,7 +585,10 @@ function getRouterConfig() {
     readOnly: process.env.ROUTER_READ_ONLY !== "false",
     note: "",
   };
-  return { ...defaults, ...dbGet("router_connection", {}) };
+  const cfg = { ...defaults, ...dbGet("router_connection", {}) };
+  // Checked on read as well: .env and old rows do not go through the save route.
+  if (!validInterfaceList(cfg.monitorInterface)) cfg.monitorInterface = "";
+  return cfg;
 }
 
 // Interface names end up in shell commands on the router, so only plain names pass.
@@ -894,19 +899,19 @@ async function sshExecValue(command, cfg, timeoutMs = 8000) {
   }
 }
 
+// The target ends up in shell commands, so the whole value must match and the
+// result is rebuilt from its checked parts, never copied from the input.
 function classifyNetworkTarget(value = "") {
-  const raw = String(value || "").trim();
+  if (typeof value !== "string") return { ok: false, error: "IP or CIDR must be text" };
+  const raw = value.trim();
   if (!raw) return { ok: false, error: "IP or CIDR is required" };
-  const [addr, prefixRaw] = raw.split("/");
-  const family = net.isIP(addr);
-  if (!family) return { ok: false, error: `Invalid IP or CIDR: ${raw}` };
-  if (prefixRaw !== undefined) {
-    if (!/^\d+$/.test(prefixRaw)) return { ok: false, error: `Invalid CIDR prefix: ${raw}` };
-    const prefix = Number(prefixRaw);
-    const max = family === 4 ? 32 : 128;
-    if (prefix < 0 || prefix > max) return { ok: false, error: `CIDR prefix out of range: ${raw}` };
-  }
-  return { ok: true, target: raw, family };
+  const m = /^([0-9A-Fa-f:.]+)(?:\/(\d{1,3}))?$/.exec(raw);
+  const family = m ? net.isIP(m[1]) : 0;
+  if (!family) return { ok: false, error: "Invalid IP or CIDR" };
+  if (m[2] === undefined) return { ok: true, target: m[1], family };
+  const prefix = Number(m[2]);
+  if (prefix > (family === 4 ? 32 : 128)) return { ok: false, error: "CIDR prefix out of range" };
+  return { ok: true, target: `${m[1]}/${prefix}`, family };
 }
 
 function routerBlockTable(cfg = getRouterConfig()) {
@@ -1623,6 +1628,11 @@ const flowTail  = { ssh: null, child: null, label: "flow" };
 function getAlertSsh()   { return alertTail.ssh; }
 function getAlertChild() { return alertTail.child; }
 
+// Single-quoted for the remote shell; control characters would end the line early.
+function shellQuotePath(value) {
+  return `'${String(value ?? "").replace(/[\x00-\x1f\x7f]/g, "").replace(/'/g, `'\\''`)}'`;
+}
+
 function startTail(onLine, ctx, logPathOverride) {
   const cfg = getConnConfig();
   const tag = `[${ctx.label}]`;
@@ -1733,7 +1743,7 @@ function startTail(onLine, ctx, logPathOverride) {
       // Send the tail command into the shell. Prefer GNU tail: Ubuntu 26.04's
       // default tail (uutils 0.2.x) ignores -n 0 on a PTY and dumps the whole
       // file, replaying weeks of old alerts on every (re)connect.
-      stream.write(`$(command -v gnutail || echo tail) -n 0 -F "${remotePath}"\n`);
+      stream.write(`$(command -v gnutail || echo tail) -n 0 -F ${shellQuotePath(remotePath)}\n`);
     });
   });
 
@@ -2288,8 +2298,9 @@ app.post("/api/router/mirror/apply", auth, async (req, res) => {
   if (!routerCanEnforce(cfg)) return res.status(403).json({ ok:false, message:"The router is set to read-only in Connection" });
   const bridges = (req.body?.bridges || []).filter(b => SAFE_BR.test(b));
   if (!bridges.length) return res.status(400).json({ ok:false, message:"No valid bridge(s) given" });
-  const sensorIp = classifyNetworkTarget(req.body?.sensorIp || "").ok ? req.body.sensorIp : "";
-  if (!sensorIp) return res.status(400).json({ ok:false, message:"Valid sensorIp required" });
+  const sensorIp = req.body?.sensorIp;
+  if (typeof sensorIp !== "string" || !net.isIPv4(sensorIp)) return res.status(400).json({ ok:false, message:"sensorIp must be a plain IPv4 address" });
+  if (!net.isIPv4(String(cfg.ip))) return res.status(400).json({ ok:false, message:"Mirroring needs the router configured by IPv4 address" });
   try {
     const r = await sshExecCommand(`sh -lc ${JSON.stringify(buildMirrorApply(bridges, cfg.ip, sensorIp))}`, cfg, 30000);
     const output = `${r.stdout || ""}${r.stderr || ""}`.trim();
@@ -2875,7 +2886,10 @@ app.get("/api/router/info", auth, async (req, res) => {
 });
 
 // ── Notification config ───────────────────────────────────────────────────────
-app.get("/api/config/notifications", auth, (req, res) => res.json(getNotifConfig()));
+const NOTIF_SECRETS = ["token", "pass", "webhook"];
+app.get("/api/config/notifications", auth, (req, res) => res.json(
+  Object.fromEntries(Object.entries(getNotifConfig()).map(([ch, cfg]) => [ch, redactConfig(cfg, NOTIF_SECRETS)]))
+));
 app.post("/api/config/notifications", auth, (req, res) => {
   dbSet("notifications", req.body);
   // Persist key notification settings to .env
@@ -2923,27 +2937,29 @@ app.get("/api/config/env", auth, (req, res) => {
       if (m) content[m[1]] = m[2];
     }
   } catch(_) {}
-  // Mask sensitive values
-  if (content.API_KEY) content.API_KEY = content.API_KEY.slice(0,6) + "•••";
-  if (content.OINKCODE) content.OINKCODE = content.OINKCODE.slice(0,8) + "•••";
-  if (content.EMAIL_PASS) content.EMAIL_PASS = "•••";
+  // Secrets never leave the server, only whether they are set.
+  for (const k of Object.keys(content)) {
+    if (/KEY$|SECRET|TOKEN|PASS|OINKCODE|WEBHOOK/.test(k) && content[k]) content[k] = "•••";
+  }
   res.json(content);
 });
 
+// Only these can be written over the API. Commands and server paths
+// (SNORT_RELOAD_CMD, RULES_PATH, DB_PATH, PORT…) are set in .env by hand:
+// the server runs or writes to them.
+const ENV_WRITABLE = new Set([
+  "SNORT_HOST","SNORT_SSH_PORT","SNORT_SSH_USER","SNORT_LOG_PATH","SNORT_AUTH_MODE",
+  "ROUTER_HOST","ROUTER_SSH_PORT","ROUTER_SSH_USER","ROUTER_AUTH_MODE","ROUTER_TYPE","ROUTER_MONITOR_IFACE","ROUTER_MIRROR_TARGET",
+  "OINKCODE","GEOIP_ENABLE","BACKEND_URL",
+  "TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","TELEGRAM_MIN_SEVERITY",
+  "EMAIL_ENABLED","EMAIL_SMTP","EMAIL_PORT","EMAIL_USER","EMAIL_PASS","EMAIL_TO","EMAIL_MIN_SEVERITY",
+  "SLACK_ENABLED","SLACK_WEBHOOK","SLACK_MIN_SEVERITY",
+]);
+
 app.post("/api/config/env", auth, (req, res) => {
-  const { key, value } = req.body;
+  const { key, value } = req.body || {};
   if (!key || typeof key !== "string") return res.status(400).json({ ok: false, message: "key required" });
-  // Security: only allow known keys
-  const ALLOWED = [
-    "SNORT_HOST","SNORT_SSH_PORT","SNORT_SSH_USER","SNORT_LOG_PATH","SNORT_AUTH_MODE",
-    "ROUTER_HOST","ROUTER_SSH_PORT","ROUTER_SSH_USER","ROUTER_AUTH_MODE","ROUTER_TYPE","ROUTER_MONITOR_IFACE","ROUTER_MIRROR_TARGET",
-    "OINKCODE","GEOIP_ENABLE","BACKEND_URL",
-    "TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","TELEGRAM_MIN_SEVERITY",
-    "EMAIL_ENABLED","EMAIL_SMTP","EMAIL_PORT","EMAIL_USER","EMAIL_PASS","EMAIL_TO","EMAIL_MIN_SEVERITY",
-    "SLACK_ENABLED","SLACK_WEBHOOK","SLACK_MIN_SEVERITY",
-    "SNORT_RELOAD_CMD","RULES_PATH","DB_PATH","PORT"
-  ];
-  if (!ALLOWED.includes(key)) return res.status(403).json({ ok: false, message: `Key "${key}" is not allowed (API_KEY is immutable)` });
+  if (!ENV_WRITABLE.has(key)) return res.status(403).json({ ok: false, message: `"${key}" cannot be changed over the API` });
   const ok = updateEnvFile({ [key]: value || "" });
   res.json({ ok, message: ok ? `${key} updated in .env` : "Failed to write .env" });
 });
@@ -2951,7 +2967,9 @@ app.post("/api/config/env", auth, (req, res) => {
 // Bulk update
 app.post("/api/config/env/bulk", auth, (req, res) => {
   const pairs = req.body; // { KEY: "value", ... }
-  if (!pairs || typeof pairs !== "object") return res.status(400).json({ ok: false });
+  if (!pairs || typeof pairs !== "object" || Array.isArray(pairs)) return res.status(400).json({ ok: false });
+  const refused = Object.keys(pairs).filter(k => !ENV_WRITABLE.has(k));
+  if (refused.length) return res.status(403).json({ ok: false, message: "Some keys cannot be changed over the API", refused });
   const ok = updateEnvFile(pairs);
   res.json({ ok, message: ok ? `${Object.keys(pairs).length} keys updated` : "Failed" });
 });
@@ -3361,13 +3379,13 @@ app.get("/api/db/stats", auth, (req, res) => {
 // ─── Generic DB browser API (powers the standalone /db viewer) ───────────────
 // Tables are whitelisted, so the table name can be safely interpolated into SQL.
 // Sort columns are validated against the real schema; all values are bound.
+// The config table holds SSH, router and notification secrets: keep it out of here.
 const DB_TABLES = {
   alerts:       { pk: "id",  label: "Alerts" },
   flows:        { pk: "id",  label: "Flows (all traffic)" },
   blocklist:    { pk: "id",  label: "Blocklist" },
   rules:        { pk: "id",  label: "Rules" },
   iptables_log: { pk: "id",  label: "iptables log" },
-  config:       { pk: "key", label: "Config" },
 };
 function tableColumns(name) {
   return db.prepare(`PRAGMA table_info(${name})`).all().map(c => c.name);
@@ -3384,7 +3402,7 @@ app.get("/api/db/tables", auth, (req, res) => {
 });
 
 app.get("/api/db/table/:name", auth, (req, res) => {
-  const meta = DB_TABLES[req.params.name];
+  const meta = Object.hasOwn(DB_TABLES, req.params.name) ? DB_TABLES[req.params.name] : null;
   if (!meta) return res.status(404).json({ error: "unknown table" });
   const name = req.params.name;
   const cols = tableColumns(name);
@@ -3405,14 +3423,14 @@ app.get("/api/db/table/:name", auth, (req, res) => {
 });
 
 app.delete("/api/db/table/:name/row/:id", auth, (req, res) => {
-  const meta = DB_TABLES[req.params.name];
+  const meta = Object.hasOwn(DB_TABLES, req.params.name) ? DB_TABLES[req.params.name] : null;
   if (!meta) return res.status(404).json({ error: "unknown table" });
   const r = db.prepare(`DELETE FROM ${req.params.name} WHERE "${meta.pk}" = ?`).run(req.params.id);
   res.json({ ok: true, deleted: r.changes });
 });
 
 app.delete("/api/db/table/:name", auth, (req, res) => {
-  const meta = DB_TABLES[req.params.name];
+  const meta = Object.hasOwn(DB_TABLES, req.params.name) ? DB_TABLES[req.params.name] : null;
   if (!meta) return res.status(404).json({ error: "unknown table" });
   const r = db.prepare(`DELETE FROM ${req.params.name}`).run();
   try { db.prepare("VACUUM").run(); } catch {}
@@ -3549,9 +3567,30 @@ app.post("/api/public/geoip", async (req, res) => {
   res.json({ results });
 });
 
+// The key only goes to SnortVision's own page. Being on a trusted device is not
+// enough: any other site open in that browser could ask for it too.
+function siteUrls() {
+  return [process.env.BACKEND_URL, ...String(process.env.CORS_ORIGIN || "").split(",")]
+    .map(v => { try { return new URL(String(v || "").trim()); } catch { return null; } })
+    .filter(Boolean);
+}
+function isOwnPage(req) {
+  const sites = siteUrls();
+  // Host: an IP or localhost cannot be DNS-rebound; a name must be configured.
+  let host;
+  try { host = new URL(`http://${req.headers.host}`).hostname; } catch { return false; }
+  const bareHost = host.replace(/^\[|\]$/g, "");
+  if (!net.isIP(bareHost) && host !== "localhost" && !sites.some(u => u.hostname === host)) return false;
+  // Browsers always send Origin on a cross-origin fetch.
+  const origin = req.headers.origin;
+  if (origin) return sites.some(u => u.origin === origin);
+  const site = req.headers["sec-fetch-site"];
+  return !site || site === "same-origin";
+}
+
 app.get("/api/public/client-config", (req, res) => {
   const ip = clientIp(req);
-  const trusted = !!API_KEY && inNets(ip, TRUSTED_NETS);
+  const trusted = !!API_KEY && inNets(ip, TRUSTED_NETS) && isOwnPage(req);
   if (trusted) console.log(`[trust] API key handed to ${ip}`);
   res.set("Cache-Control", "no-store");
   res.json({

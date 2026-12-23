@@ -289,6 +289,8 @@ BACKEND_URL=https://snortvision.example.com
 CORS_ORIGIN=https://snortvision.example.com
 ```
 
+Trusted devices get the key only when the page is opened by IP address, `localhost` or a name listed in `BACKEND_URL` / `CORS_ORIGIN`.
+
 > Trust is per IP address. Give trusted phones a DHCP reservation and turn off per-network MAC randomisation, or they will drop to "offline" when their address changes.
 
 ### 6. Send blocks to the firewall (optional, OPNsense)

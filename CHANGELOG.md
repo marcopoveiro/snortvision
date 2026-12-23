@@ -3,7 +3,13 @@
 ## Unreleased
 
 - **Security:** the `/ws` stream now needs the API key. Before, anyone who could reach the port received the last alerts and flows.
+- **Security:** block targets and the mirror sensor address are fully checked before they reach a shell command.
+- **Security:** the DB explorer no longer serves the `config` table, and stored tokens, passwords and webhooks are no longer returned by the settings API.
+- **Security:** trusted devices receive the API key only on SnortVision's own page. If you open it by name, that name must be in `BACKEND_URL` or `CORS_ORIGIN`.
+- **Security:** the settings API can no longer change commands or server paths (`SNORT_RELOAD_CMD`, `RULES_PATH`, `DB_PATH`, `PORT`); set them in `.env`.
+- After updating, replace `API_KEY` in `.env`.
 - `LICENSE` file added (MIT).
+- Lock files point to the public npm registry.
 
 ## v0.2 (October 2026)
 
