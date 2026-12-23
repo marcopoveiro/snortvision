@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Security:** the `/ws` stream now needs the API key. Before, anyone who could reach the port received the last alerts and flows.
+- `LICENSE` file added (MIT).
+
 ## v0.2 (October 2026)
 
 ### Live map

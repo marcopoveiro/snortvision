@@ -1767,7 +1767,15 @@ function stopAllTails() {
 // ─── Express + WebSocket ─────────────────────────────────────────────────────
 const app    = express();
 const server = http.createServer(app);
-const wss    = new WebSocketServer({ server, path: "/ws" });
+// The stream carries alerts and flows, so the handshake needs the API key too.
+const wss    = new WebSocketServer({
+  server,
+  path: "/ws",
+  verifyClient: ({ req }, done) => {
+    if (validKey(requestKey(req))) return done(true);
+    done(false, 401, "Unauthorized");
+  },
+});
 
 // Allow requests from any origin that the frontend might be served from.
 // Set CORS_ORIGIN env var to restrict (e.g. https://snort.rodrigues.lu).
@@ -1800,7 +1808,7 @@ app.get("/", (req, res) => {
     endpoints: {
       public_health: "/api/public/health",
       protected_health: "/api/health?key=YOUR_API_KEY",
-      websocket: "/ws",
+      websocket: "/ws?key=YOUR_API_KEY",
     },
   });
 });
@@ -1855,10 +1863,20 @@ function clientIp(req) {
   return null;
 }
 
+// Key from the X-API-Key header, or ?key= (browsers cannot set headers on a WebSocket).
+function requestKey(req) {
+  if (req.headers["x-api-key"]) return req.headers["x-api-key"];
+  try { return new URL(req.url, "http://localhost").searchParams.get("key"); }
+  catch { return null; }
+}
+function validKey(k) {
+  if (!API_KEY) return true;
+  if (typeof k !== "string") return false;
+  const hash = v => crypto.createHash("sha256").update(v).digest();
+  return crypto.timingSafeEqual(hash(k), hash(API_KEY));
+}
 function auth(req, res, next) {
-  if (!API_KEY) return next();
-  const k = req.headers["x-api-key"] || req.query.key;
-  if (k !== API_KEY) return res.status(401).json({ error: "Unauthorized" });
+  if (!validKey(requestKey(req))) return res.status(401).json({ error: "Unauthorized" });
   next();
 }
 

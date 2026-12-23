@@ -356,6 +356,7 @@ curl -H "X-API-Key: $KEY" -X DELETE "https://snortvision.example.com/api/alerts?
 ## Security model
 
 - The sensor's capture NIC has no IP: the IDS cannot be reached from the network it watches.
+- The REST API and the `/ws` stream both need the API key (`X-API-Key` header or `?key=`).
 - Router access is **read-only by default**; changes only happen when you turn read-only off on a platform that supports it.
 - Secrets (SSH passwords, router keys, Oinkcode) stay on the server and are never sent back to the browser.
 - OPNsense API calls go over a socket whose certificate is checked against the pinned one **before** the key pair is sent.
@@ -394,7 +395,7 @@ curl -H "X-API-Key: $KEY" -X DELETE "https://snortvision.example.com/api/alerts?
 
 ## License
 
-MIT: free to use, fork and contribute.
+[MIT](LICENSE): free to use, fork and contribute.
 
 <p align="center">
   <i>Built in Luxembourg · Running 24/7 on a home lab · Watching real traffic</i>
