@@ -7,7 +7,7 @@
 - **Security:** the DB explorer no longer serves the `config` table, and stored tokens, passwords and webhooks are no longer returned by the settings API.
 - **Security:** trusted devices receive the API key only on SnortVision's own page. If you open it by name, that name must be in `BACKEND_URL` or `CORS_ORIGIN`.
 - **Security:** `/api/config/env` only accepts `BACKEND_URL`, `GEOIP_ENABLE` and the `*_MIN_SEVERITY` settings. Set commands and server paths in `.env`; hosts and secrets have their own routes. Values are written so they cannot add or change other settings.
-- After updating, replace `API_KEY` in `.env`.
+- After updating, replace `API_KEY` in `.env`. Trusted devices pick up the new key on page load; other devices need it pasted again.
 - `LICENSE` file added (MIT).
 - Lock files point to the public npm registry.
 

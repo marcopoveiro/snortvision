@@ -3661,11 +3661,14 @@ export default function SnortVision() {
 
   // ── Recover backendUrl / API key from server (trusted devices get the key) ──
   useEffect(()=>{
-    if(backendUrl && apiKey) return; // already have both
+    // Asked on every load, so a trusted device picks up a rotated key by itself.
+    // A key saved for another backend is left alone.
+    let ownBackend = !backendUrl;
+    try { ownBackend = ownBackend || new URL(backendUrl).origin === window.location.origin; } catch {}
     fetch("/api/public/client-config", { cache:"no-store" })
       .then(r=>{ if(!r.ok) throw new Error("no config"); return r.json(); })
       .then(cfg=>{
-        if(cfg.apiKey && !apiKey) setApiKey(cfg.apiKey);
+        if(cfg.apiKey && cfg.apiKey !== apiKey && (!apiKey || ownBackend)) setApiKey(cfg.apiKey);
         if(backendUrl || !cfg.backendUrl) return;
         // The stored BACKEND_URL may have been auto-saved from a LAN session
         // (e.g. http://192.168.1.20:3000). Behind a reverse proxy (Nginx Proxy
