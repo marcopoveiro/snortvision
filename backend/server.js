@@ -7,7 +7,8 @@ const fs = require("fs");
 const BACKEND_ENV_PATH = path.resolve(__dirname, ".env");
 const ROOT_ENV_PATH = path.resolve(__dirname, "..", ".env");
 const DEFAULT_ENV_PATH = fs.existsSync(BACKEND_ENV_PATH) ? BACKEND_ENV_PATH : ROOT_ENV_PATH;
-require("dotenv").config({ path: process.env.ENV_FILE || DEFAULT_ENV_PATH });
+const dotenv = require("dotenv");
+dotenv.config({ path: process.env.ENV_FILE || DEFAULT_ENV_PATH });
 
 const express    = require("express");
 const { WebSocketServer, WebSocket } = require("ws");
@@ -522,26 +523,41 @@ function dbSet(key, value) {
 // ─── .env file writer — persists UI changes to disk ──────────────────────────
 const ENV_PATH = path.resolve(process.env.ENV_FILE || DEFAULT_ENV_PATH);
 
+// Written so that dotenv (and docker compose) read back exactly the same value.
+// Returns null when a value cannot be represented safely.
+function envLiteral(value) {
+  if (/^[A-Za-z0-9_.\/:@,+=%-]*$/.test(value)) return value;
+  if (!value.includes("'") && !value.endsWith("\\")) return `'${value}'`;
+  if (!/["\\$`]/.test(value)) return `"${value}"`;
+  return null;
+}
+
 function updateEnvFile(kvPairs) {
   // kvPairs: { KEY: "value", KEY2: "value2", ... }
   let content = "";
   try { content = fs.readFileSync(ENV_PATH, "utf8"); } catch(_) {}
+  const before = dotenv.parse(content);
 
+  const clean = {};
   for (const [key, rawValue] of Object.entries(kvPairs)) {
-    // A line break would let one value add other settings to the file.
-    const value = String(rawValue ?? "").replace(/[\x00-\x1f\x7f]/g, "");
-    const escaped = value.replace(/"/g, '\\"');
+    // Line breaks (U+2028/2029 included) would let one value add other settings.
+    const value = String(rawValue ?? "").replace(/[\x00-\x1f\x7f\u0085\u2028\u2029]/g, "").trim();
+    const literal = envLiteral(value);
+    if (literal === null) { console.error(`[ENV] ${key}: value cannot be stored in .env`); return false; }
+    clean[key] = value;
+    const line = `${key}=${literal}`;
     const regex = new RegExp(`^${key}=.*$`, "m");
-    const line = `${key}=${escaped}`;
-    if (regex.test(content)) {
-      content = content.replace(regex, () => line);
-    } else {
-      content = content.trimEnd() + "\n" + line + "\n";
-    }
-    // Also update process.env so runtime reflects change immediately
-    process.env[key] = value;
+    content = regex.test(content) ? content.replace(regex, () => line) : content.trimEnd() + "\n" + line + "\n";
   }
 
+  // Nothing but the intended keys may change.
+  const after = dotenv.parse(content);
+  const wrong = [...new Set([...Object.keys(before), ...Object.keys(after), ...Object.keys(clean)])]
+    .filter(k => after[k] !== (Object.hasOwn(clean, k) ? clean[k] : before[k]));
+  if (wrong.length) { console.error(`[ENV] Refused: the write would also change ${wrong.join(", ")}`); return false; }
+
+  // Runtime reflects the change even if the file is read-only.
+  Object.assign(process.env, clean);
   try {
     fs.writeFileSync(ENV_PATH, content);
     console.log(`[ENV] Updated ${ENV_PATH}: ${Object.keys(kvPairs).join(", ")}`);
@@ -2901,6 +2917,9 @@ app.post("/api/config/notifications", auth, (req, res) => {
     envPairs.TELEGRAM_MIN_SEVERITY = n.telegram.minSev || "high";
   }
   if (n.email) {
+    // A password saved for one mail server is never kept for another.
+    const moved = (n.email.smtp || "") !== (process.env.EMAIL_SMTP || "") || (n.email.user || "") !== (process.env.EMAIL_USER || "");
+    if (n.email.pass || moved) envPairs.EMAIL_PASS = n.email.pass || "";
     envPairs.EMAIL_ENABLED = n.email.enabled ? "true" : "false";
     envPairs.EMAIL_SMTP = n.email.smtp || "";
     envPairs.EMAIL_USER = n.email.user || "";
@@ -2931,11 +2950,7 @@ app.post("/api/config/notifications/test/:ch", auth, async (req, res) => {
 app.get("/api/config/env", auth, (req, res) => {
   let content = {};
   try {
-    const raw = fs.readFileSync(ENV_PATH, "utf8");
-    for (const line of raw.split("\n")) {
-      const m = line.match(/^([A-Z_]+)=(.*)$/);
-      if (m) content[m[1]] = m[2];
-    }
+    content = dotenv.parse(fs.readFileSync(ENV_PATH, "utf8"));
   } catch(_) {}
   // Secrets never leave the server, only whether they are set.
   for (const k of Object.keys(content)) {
@@ -2944,16 +2959,12 @@ app.get("/api/config/env", auth, (req, res) => {
   res.json(content);
 });
 
-// Only these can be written over the API. Commands and server paths
-// (SNORT_RELOAD_CMD, RULES_PATH, DB_PATH, PORT…) are set in .env by hand:
-// the server runs or writes to them.
+// Only these can be written here. Hosts, users and secrets go through their own
+// routes, which drop a stored secret when its destination changes. Commands and
+// server paths (SNORT_RELOAD_CMD, RULES_PATH, DB_PATH, PORT…) are set by hand.
 const ENV_WRITABLE = new Set([
-  "SNORT_HOST","SNORT_SSH_PORT","SNORT_SSH_USER","SNORT_LOG_PATH","SNORT_AUTH_MODE",
-  "ROUTER_HOST","ROUTER_SSH_PORT","ROUTER_SSH_USER","ROUTER_AUTH_MODE","ROUTER_TYPE","ROUTER_MONITOR_IFACE","ROUTER_MIRROR_TARGET",
-  "OINKCODE","GEOIP_ENABLE","BACKEND_URL",
-  "TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","TELEGRAM_MIN_SEVERITY",
-  "EMAIL_ENABLED","EMAIL_SMTP","EMAIL_PORT","EMAIL_USER","EMAIL_PASS","EMAIL_TO","EMAIL_MIN_SEVERITY",
-  "SLACK_ENABLED","SLACK_WEBHOOK","SLACK_MIN_SEVERITY",
+  "BACKEND_URL","GEOIP_ENABLE",
+  "TELEGRAM_MIN_SEVERITY","EMAIL_MIN_SEVERITY","SLACK_MIN_SEVERITY",
 ]);
 
 app.post("/api/config/env", auth, (req, res) => {
